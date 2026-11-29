@@ -53,6 +53,9 @@ pub struct SubmitTransaction<'info> {
 ///
 /// Properties enforced: P5, P6, P7, P15, P21, P22, P23, P25, P27
 pub fn handler(ctx: Context<SubmitTransaction>, amount: u64) -> Result<()> {
+    // A policy rejection returns Ok(()) without transferring: returning Err would
+    // roll back the reputation penalty and failure count, so the circuit breaker
+    // could never trip. Rejections are reported through TransactionProcessed.
     let profile = &mut ctx.accounts.agent_profile;
     let policy = &ctx.accounts.agent_policy;
 
@@ -132,7 +135,7 @@ pub fn handler(ctx: Context<SubmitTransaction>, amount: u64) -> Result<()> {
             timestamp: Clock::get()?.unix_timestamp,
         });
 
-        return Err(SentinelError::ReputationTooLow.into());
+        return Ok(());
     }
 
     // ── Step 3: Policy Gate — Amount Check ──────────────────────────────
@@ -170,7 +173,7 @@ pub fn handler(ctx: Context<SubmitTransaction>, amount: u64) -> Result<()> {
             timestamp: Clock::get()?.unix_timestamp,
         });
 
-        return Err(SentinelError::AmountExceedsMax.into());
+        return Ok(());
     }
 
     // ── Step 4: Policy Gate — Receiver Check ────────────────────────────
@@ -207,7 +210,7 @@ pub fn handler(ctx: Context<SubmitTransaction>, amount: u64) -> Result<()> {
             timestamp: Clock::get()?.unix_timestamp,
         });
 
-        return Err(SentinelError::ReceiverNotAllowed.into());
+        return Ok(());
     }
 
     // ── Step 5: Tiered Policy Gate (Req 22) ─────────────────────────────
@@ -243,7 +246,7 @@ pub fn handler(ctx: Context<SubmitTransaction>, amount: u64) -> Result<()> {
             timestamp: Clock::get()?.unix_timestamp,
         });
 
-        return Err(SentinelError::HighValueReputationInsufficient.into());
+        return Ok(());
     }
 
     // ── Step 6: CPI SOL Transfer ────────────────────────────────────────

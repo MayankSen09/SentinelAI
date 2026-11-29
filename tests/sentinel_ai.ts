@@ -198,10 +198,8 @@ describe("sentinel_ai", () => {
 
   // ─── Property 5: Reputation Gate Rejection + Decrement ──────────────────
   //
-  // NOTE: Solana transactions are atomic — when an instruction returns Err,
-  // ALL account modifications in that tx are reverted. The contract modifies
-  // reputation before returning ReputationTooLow, but the runtime rolls it
-  // back. This test verifies the error is thrown; reputation stays unchanged.
+  // A rejection returns Ok without transferring, so the penalty and the
+  // failure count persist (an Err would roll them back).
 
   describe("Property 5: Reputation Gate Rejection and Decrement", () => {
     it("rejects when reputation < min_reputation", async () => {
@@ -244,37 +242,31 @@ describe("sentinel_ai", () => {
         .rpc();
 
       // Submit transaction — should fail reputation gate
-      try {
-        await program.methods
-          .submitTransaction(new BN(10_000))
-          .accounts({
-            agentProfile: profilePDA,
-            agentPolicy: policyPDA,
-            agent: agent.publicKey,
-            receiver: receiver.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .signers([agent])
-          .rpc();
-        expect.fail("Should have thrown ReputationTooLow");
-      } catch (err: any) {
-        expect(err.error?.errorCode?.code || err.message).to.contain(
-          "ReputationTooLow"
-        );
-      }
+      await program.methods
+        .submitTransaction(new BN(10_000))
+        .accounts({
+          agentProfile: profilePDA,
+          agentPolicy: policyPDA,
+          agent: agent.publicKey,
+          receiver: receiver.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([agent])
+        .rpc();
 
-      // Solana reverts state on tx failure, so reputation stays at 50
       const profile = await program.account.agentProfile.fetch(profilePDA);
-      expect(profile.reputationScore.toNumber()).to.equal(50);
-      expect(profile.totalTransactions.toNumber()).to.equal(0);
+      expect(profile.reputationScore.toNumber()).to.equal(45);
+      expect(profile.totalTransactions.toNumber()).to.equal(1);
       expect(profile.successfulTransactions.toNumber()).to.equal(0);
+      expect(profile.consecutiveFailures).to.equal(1);
+      expect(await provider.connection.getBalance(receiver.publicKey)).to.equal(0);
     });
   });
 
   // ─── Property 6: Policy Violation Rejection ─────────────────────────────
 
   describe("Property 6: Policy Violation Rejection", () => {
-    it("rejects when amount exceeds max_amount — no state change", async () => {
+    it("rejects when amount exceeds max_amount — records the failure, no transfer", async () => {
       const agent = Keypair.generate();
       await airdrop(agent.publicKey, 5);
 
@@ -313,33 +305,27 @@ describe("sentinel_ai", () => {
         .rpc();
 
       // Submit with amount = 5000 (exceeds max)
-      try {
-        await program.methods
-          .submitTransaction(new BN(5000))
-          .accounts({
-            agentProfile: profilePDA,
-            agentPolicy: policyPDA,
-            agent: agent.publicKey,
-            receiver: receiver.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .signers([agent])
-          .rpc();
-        expect.fail("Should have thrown AmountExceedsMax");
-      } catch (err: any) {
-        expect(err.error?.errorCode?.code || err.message).to.contain(
-          "AmountExceedsMax"
-        );
-      }
+      await program.methods
+        .submitTransaction(new BN(5000))
+        .accounts({
+          agentProfile: profilePDA,
+          agentPolicy: policyPDA,
+          agent: agent.publicKey,
+          receiver: receiver.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([agent])
+        .rpc();
 
-      // Verify NO state change (Solana reverts on tx failure)
       const profile = await program.account.agentProfile.fetch(profilePDA);
       expect(profile.reputationScore.toNumber()).to.equal(50);
-      expect(profile.totalTransactions.toNumber()).to.equal(0);
+      expect(profile.totalTransactions.toNumber()).to.equal(1);
       expect(profile.successfulTransactions.toNumber()).to.equal(0);
+      expect(profile.consecutiveFailures).to.equal(1);
+      expect(await provider.connection.getBalance(receiver.publicKey)).to.equal(0);
     });
 
-    it("rejects when receiver doesn't match policy — no state change", async () => {
+    it("rejects when receiver doesn't match policy — records the failure, no transfer", async () => {
       const agent = Keypair.generate();
       await airdrop(agent.publicKey, 5);
 
@@ -378,28 +364,85 @@ describe("sentinel_ai", () => {
         .rpc();
 
       // Submit with wrong receiver
-      try {
-        await program.methods
-          .submitTransaction(new BN(10_000))
+      await program.methods
+        .submitTransaction(new BN(10_000))
+        .accounts({
+          agentProfile: profilePDA,
+          agentPolicy: policyPDA,
+          agent: agent.publicKey,
+          receiver: wrongReceiver.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([agent])
+        .rpc();
+
+      const profile = await program.account.agentProfile.fetch(profilePDA);
+      expect(profile.reputationScore.toNumber()).to.equal(50);
+      expect(profile.consecutiveFailures).to.equal(1);
+      expect(await provider.connection.getBalance(wrongReceiver.publicKey)).to.equal(0);
+    });
+  });
+
+  // ─── Property 21/23: Circuit Breaker ────────────────────────────────────
+
+  describe("Property 21/23: Circuit Breaker", () => {
+    it("freezes after 3 consecutive rejections and blocks the next submission", async () => {
+      const agent = Keypair.generate();
+      await airdrop(agent.publicKey, 5);
+
+      const receiver = Keypair.generate();
+      const [profilePDA] = deriveProfilePDA(agent.publicKey);
+      const [policyPDA] = derivePolicyPDA(agent.publicKey);
+
+      await program.methods
+        .initializeAgentProfile()
+        .accounts({
+          agentProfile: profilePDA,
+          agent: agent.publicKey,
+          payer: agent.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([agent])
+        .rpc();
+
+      await program.methods
+        .setPolicy(new BN(1000), receiver.publicKey, new BN(0), false, new BN(0), new BN(0))
+        .accounts({
+          agentPolicy: policyPDA,
+          owner: agent.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([agent])
+        .rpc();
+
+      const submit = (amount: number) =>
+        program.methods
+          .submitTransaction(new BN(amount))
           .accounts({
             agentProfile: profilePDA,
             agentPolicy: policyPDA,
             agent: agent.publicKey,
-            receiver: wrongReceiver.publicKey,
+            receiver: receiver.publicKey,
             systemProgram: SystemProgram.programId,
           })
           .signers([agent])
           .rpc();
-        expect.fail("Should have thrown ReceiverNotAllowed");
-      } catch (err: any) {
-        expect(err.error?.errorCode?.code || err.message).to.contain(
-          "ReceiverNotAllowed"
-        );
+
+      for (let i = 0; i < 3; i++) {
+        await submit(5000);
       }
 
-      // Verify NO state change
       const profile = await program.account.agentProfile.fetch(profilePDA);
-      expect(profile.reputationScore.toNumber()).to.equal(50);
+      expect(profile.consecutiveFailures).to.equal(3);
+      expect(profile.frozen).to.equal(true);
+
+      try {
+        await submit(500);
+        expect.fail("Should have thrown AgentFrozen");
+      } catch (err: any) {
+        expect(err.error?.errorCode?.code || err.message).to.contain("AgentFrozen");
+      }
+      expect(await provider.connection.getBalance(receiver.publicKey)).to.equal(0);
     });
   });
 
